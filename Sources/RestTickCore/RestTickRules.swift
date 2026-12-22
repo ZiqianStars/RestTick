@@ -12,14 +12,38 @@ public enum RestTickRules {
         (systemIdle && !mediaActive) || screenLocked || screensaverActive
     }
 
-    /// 累加清醒时长：忽略负增量，单次增量封顶，总量不超过一个专注周期。
+    /// 累加清醒时长：忽略负增量，总量不超过一个专注周期。
+    /// 清醒时钟（`mach_absolute_time`）本身不含系统休眠，休眠期间也不会产生 tick，
+    /// 因此这里不对单次增量做截断：真实的清醒间隔要如实累计，
+    /// 否则“增量上限”这类节流会推迟结束判定。
     public static func accumulate(
         _ accumulated: TimeInterval,
         awakeDelta: TimeInterval,
-        focusSeconds: TimeInterval,
-        deltaCap: TimeInterval = 5
+        focusSeconds: TimeInterval
     ) -> TimeInterval {
-        min(max(0, accumulated) + min(max(0, awakeDelta), deltaCap), max(0, focusSeconds))
+        min(max(0, accumulated) + max(0, awakeDelta), max(0, focusSeconds))
+    }
+
+    /// 两个单调时钟的单次增量差超过容差，说明期间系统休眠过：
+    /// awake 时钟在睡眠时停走，continuous 时钟继续走，差值即为睡眠时长。
+    public static func didSleep(
+        awakeDelta: TimeInterval,
+        continuousDelta: TimeInterval,
+        tolerance: TimeInterval = 1.5
+    ) -> Bool {
+        continuousDelta - awakeDelta > tolerance
+    }
+
+    /// 从离开屏幕（休眠 / 锁屏 / 屏保）返回后，是否要把当前这一轮计时清零重开。
+    /// - 系统休眠：休眠不计入用眼时长，唤醒后重新开始，避免带着睡前的累计刚唤醒就弹遮罩；
+    /// - 仅锁屏/屏保：离开时长达到一次休息时长才视为已经休息过；不足时保留进度继续倒计时。
+    public static func shouldRestartRoundAfterAway(
+        systemSlept: Bool,
+        awaySeconds: TimeInterval,
+        breakSeconds: TimeInterval
+    ) -> Bool {
+        if systemSlept { return true }
+        return awaySeconds > 0 && awaySeconds >= max(0, breakSeconds)
     }
 
     /// 倒计时文本 mm:ss，向上取整，避免剩余不足 1 秒时提前显示 00:00。

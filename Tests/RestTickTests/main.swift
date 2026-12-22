@@ -41,9 +41,32 @@ expect(RestTickRules.isIdle(
 // MARK: - 累计时长
 
 expectEqual(RestTickRules.accumulate(10, awakeDelta: 1, focusSeconds: 100), 11, "正常累加")
-expectEqual(RestTickRules.accumulate(10, awakeDelta: 120, focusSeconds: 100), 15, "单次增量封顶 5 秒")
+expectEqual(RestTickRules.accumulate(10, awakeDelta: 120, focusSeconds: 1000), 130, "清醒间隔如实累计，不做增量截断")
 expectEqual(RestTickRules.accumulate(99, awakeDelta: 5, focusSeconds: 100), 100, "不超过专注周期")
 expectEqual(RestTickRules.accumulate(10, awakeDelta: -3, focusSeconds: 100), 10, "忽略负增量")
+
+// MARK: - 休眠识别与唤醒策略
+
+expect(!RestTickRules.didSleep(awakeDelta: 1, continuousDelta: 1.2), "正常 tick 不算休眠")
+expect(RestTickRules.didSleep(awakeDelta: 1, continuousDelta: 3600), "两个时钟的增量差即休眠时长")
+expect(!RestTickRules.didSleep(awakeDelta: 120, continuousDelta: 120), "仅进程被节流、系统未休眠时不算休眠")
+
+expect(
+    RestTickRules.shouldRestartRoundAfterAway(systemSlept: true, awaySeconds: 3, breakSeconds: 300),
+    "系统休眠后总是重新计时，哪怕只睡了几秒"
+)
+expect(
+    RestTickRules.shouldRestartRoundAfterAway(systemSlept: false, awaySeconds: 600, breakSeconds: 300),
+    "锁屏/屏保离开够一次休息时长时重新计时"
+)
+expect(
+    !RestTickRules.shouldRestartRoundAfterAway(systemSlept: false, awaySeconds: 120, breakSeconds: 300),
+    "短暂锁屏保留原进度"
+)
+expect(
+    !RestTickRules.shouldRestartRoundAfterAway(systemSlept: false, awaySeconds: 0, breakSeconds: 300),
+    "没有离开屏幕时不重开"
+)
 
 // MARK: - 文本与进度
 

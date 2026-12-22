@@ -20,7 +20,8 @@ enum EngineNote: Equatable {
 /// 计时与调度中枢。
 /// 计时以“累计清醒活跃时间”为准：键鼠空闲超阈值、锁屏、屏保时都不计时；
 /// 但有媒体播放（其他进程持有防熄屏断言）时视为仍在使用电脑，空闲也不暂停计时。
-/// 休眠/唤醒后按单调时钟重新校准，避免把睡眠时间或一次长跳变算进使用时长。
+/// 计时使用不含休眠的单调时钟（`mach_absolute_time`），因此休眠时长天然不计入用眼时长；
+/// 休眠或长时间离开屏幕后从新一轮计时开始，避免带着睡前的累计在刚唤醒时就弹出休息遮罩。
 @MainActor
 final class RestTickEngine: ObservableObject {
     static let shared = RestTickEngine()
@@ -80,6 +81,8 @@ final class RestTickEngine: ObservableObject {
     private var lastAwake = 0.0
     private var lastContinuous = 0.0
     private var wasIdle = false
+    /// 锁屏/屏保开始的时刻（continuous 时钟，含休眠），用于判断这次离开了屏幕多久。
+    private var awaySinceContinuous: Double?
 
     private init() {
         let defaults = UserDefaults.standard
@@ -196,11 +199,11 @@ final class RestTickEngine: ObservableObject {
             Task { @MainActor in self?.objectWillChange.send() }
         }
 
-        // 打开菜单或从休眠回到前台时再核对一次截止时间，作为定时器之外的兜底。
+        // 打开菜单或从休眠回到前台时再核对一次离开时长，作为定时器之外的兜底。
         activationObserver = NotificationCenter.default.addObserver(
             forName: NSApplication.didBecomeActiveNotification, object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.handleWakeGap() }
+            Task { @MainActor in self?.handleWake() }
         }
 
         registerSystemObservers()
@@ -257,10 +260,22 @@ final class RestTickEngine: ObservableObject {
             observers.append(observer)
         }
 
+        // 显示器休眠但系统仍醒（不锁屏）时同样算离开屏幕，记录起点供唤醒后判断。
+        let screensSleep = workspaceCenter.addObserver(
+            forName: NSWorkspace.screensDidSleepNotification, object: nil, queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor in self?.markAway() }
+        }
+        observers.append(screensSleep)
+
         let lockObserver = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screenIsLocked"), object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.note = .locked }
+            Task { @MainActor in
+                guard let self else { return }
+                self.markAway()
+                self.note = .locked
+            }
         }
         observers.append(lockObserver)
 
@@ -278,14 +293,22 @@ final class RestTickEngine: ObservableObject {
         let screensaverStart = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screensaver.didstart"), object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.screensaverActive = true }
+            Task { @MainActor in
+                guard let self else { return }
+                self.markAway()
+                self.screensaverActive = true
+            }
         }
         observers.append(screensaverStart)
 
         let screensaverStop = distributedCenter.addObserver(
             forName: Notification.Name("com.apple.screensaver.didstop"), object: nil, queue: .main
         ) { [weak self] _ in
-            Task { @MainActor in self?.screensaverActive = false }
+            Task { @MainActor in
+                guard let self else { return }
+                self.screensaverActive = false
+                self.handleWake()
+            }
         }
         observers.append(screensaverStop)
     }
@@ -297,16 +320,22 @@ final class RestTickEngine: ObservableObject {
         let nowContinuous = MonotonicClock.continuousNow()
         let awakeDelta = max(0, nowAwake - lastAwake)
         let continuousDelta = max(0, nowContinuous - lastContinuous)
-        let slept = continuousDelta - awakeDelta > 1.5
 
         lastAwake = nowAwake
         lastContinuous = nowContinuous
 
-        if slept { handleWakeGap() }
+        // 休眠期间 awake 时钟停走、continuous 时钟继续走：这一 tick 的增量差就是睡眠时长。
+        // 睡眠时长既不能计入用眼时长，也不能让上一轮的累计跨过睡眠继续生效。
+        if RestTickRules.didSleep(awakeDelta: awakeDelta, continuousDelta: continuousDelta) {
+            Log.engine.notice("检测到系统休眠 \(Int(continuousDelta)) 秒，重新开始本轮计时")
+            returnFromAway(systemSlept: true, awaySeconds: continuousDelta)
+            return
+        }
+
+        refreshSystemState(now: nowAwake)
 
         switch phase {
         case .counting:
-            refreshSystemState(now: nowAwake)
             let systemIdle = ActivityMonitor.idleSeconds >= idleThreshold
             let idle = RestTickRules.isIdle(
                 systemIdle: systemIdle,
@@ -323,7 +352,6 @@ final class RestTickEngine: ObservableObject {
                 if remaining > 0, remaining <= prewarnLead { prewarned = false }
             }
             if !idle {
-                // 上限截断，避免计时器被系统合并造成一次巨大跳变。
                 accumulated = RestTickRules.accumulate(
                     accumulated,
                     awakeDelta: awakeDelta,
@@ -332,12 +360,14 @@ final class RestTickEngine: ObservableObject {
             }
             updateRemaining(max(0, focusSeconds - accumulated))
             if remaining <= prewarnLead { prewarnIfNeeded() }
-            if remaining <= 0 { beginBreak() }
+            // 结束判定直接用累计时长，不依赖倒计时显示值的刷新阈值。
+            if accumulated >= focusSeconds { beginBreak() }
 
         case .resting(let end):
             setIdle(false)
             updateRemaining(max(0, end.timeIntervalSinceNow))
-            if remaining <= 0 { finishBreak(skipped: false) }
+            // 结束判定用墙钟截止时刻，避免显示值刷新阈值影响收尾。
+            if Date() >= end { finishBreak(skipped: false) }
 
         case .paused(let until):
             setIdle(false)
@@ -347,10 +377,19 @@ final class RestTickEngine: ObservableObject {
     }
 
     /// 锁屏与媒体断言不需要每秒查询：锁屏每 2 秒、媒体每 5 秒检查一次，其余 tick 复用结果。
+    /// 锁屏状态的变化同时作为“离开/返回”的兜底信号，通知偶尔缺失时也能校准。
     private func refreshSystemState(now: Double) {
         if now - lastSessionCheck >= 2 {
             lastSessionCheck = now
-            screenLocked = ActivityMonitor.screenIsLocked
+            let locked = ActivityMonitor.screenIsLocked
+            if locked != screenLocked {
+                screenLocked = locked
+                if locked {
+                    markAway()
+                } else {
+                    handleWake()
+                }
+            }
         }
         if now - lastMediaCheck >= 5 {
             lastMediaCheck = now
@@ -368,22 +407,75 @@ final class RestTickEngine: ObservableObject {
         if remaining != next { remaining = next }
     }
 
+    /// 休眠唤醒、解锁、会话恢复的统一入口：先算出离开时长与是否休眠，再决定重开还是继续这一轮。
     private func handleWake() {
-        lastAwake = MonotonicClock.awakeNow()
-        lastContinuous = MonotonicClock.continuousNow()
-        handleWakeGap()
+        let nowAwake = MonotonicClock.awakeNow()
+        let nowContinuous = MonotonicClock.continuousNow()
+        let awakeDelta = max(0, nowAwake - lastAwake)
+        let continuousDelta = max(0, nowContinuous - lastContinuous)
+
+        lastAwake = nowAwake
+        lastContinuous = nowContinuous
+
+        // continuous 与 awake 的增量差就是这段时间里的系统休眠时长。
+        let slept = RestTickRules.didSleep(awakeDelta: awakeDelta, continuousDelta: continuousDelta)
+        let away = consumeAwayInterval()
+        if slept {
+            Log.engine.notice("唤醒时检测到休眠 \(Int(continuousDelta)) 秒")
+        }
+        returnFromAway(systemSlept: slept, awaySeconds: max(continuousDelta, away))
     }
 
-    private func handleWakeGap() {
-        if case .resting(let end) = phase, Date() >= end {
-            finishBreak(skipped: false)
+    /// 记录离开屏幕的起点（锁屏 / 屏保开始时调用），重复通知不覆盖最早的时刻。
+    private func markAway() {
+        if awaySinceContinuous == nil {
+            awaySinceContinuous = MonotonicClock.continuousNow()
         }
-        if case .paused(let until) = phase, RestTickRules.pauseHasExpired(now: Date(), until: until) {
-            resumeFromPause()
-        }
-        // 唤醒后允许重新提示一次，避免睡醒后错过预告。
-        if case .counting = phase, remaining > 0, remaining <= prewarnLead {
+    }
+
+    /// 取出并清空离开起点，返回这次离开屏幕的时长；没有记录时返回 0。
+    private func consumeAwayInterval() -> TimeInterval {
+        guard let since = awaySinceContinuous else { return 0 }
+        awaySinceContinuous = nil
+        return max(0, MonotonicClock.continuousNow() - since)
+    }
+
+    /// 回到电脑前的处理：
+    /// - 系统休眠过：休眠不算用眼时长，从新一轮计时开始；
+    /// - 仅锁屏/屏保：离开时长够一次休息才算已经休息过并重开，不够则保留进度继续倒计时；
+    /// - 休息中：离开屏幕本身就算休息过了，直接收尾；暂停则按到期时间判断是否恢复。
+    private func returnFromAway(systemSlept: Bool, awaySeconds: TimeInterval) {
+        switch phase {
+        case .counting:
+            guard RestTickRules.shouldRestartRoundAfterAway(
+                systemSlept: systemSlept,
+                awaySeconds: awaySeconds,
+                breakSeconds: breakSeconds
+            ) else {
+                // 离开时间不够一次休息：保留进度，但允许重新预告，避免回来后错过提醒。
+                if remaining > 0, remaining <= prewarnLead { prewarned = false }
+                return
+            }
+            Log.engine.notice("离开 \(Int(awaySeconds)) 秒后重新开始本轮计时")
+            toast.dismiss()
+            accumulated = 0
             prewarned = false
+            wasIdle = false
+            isIdle = false
+            note = nil
+            remaining = focusSeconds
+            lastAwake = MonotonicClock.awakeNow()
+            lastContinuous = MonotonicClock.continuousNow()
+
+        case .resting(let end):
+            if systemSlept || Date() >= end {
+                finishBreak(skipped: false)
+            }
+
+        case .paused(let until):
+            if RestTickRules.pauseHasExpired(now: Date(), until: until) {
+                resumeFromPause()
+            }
         }
     }
 
