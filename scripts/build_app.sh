@@ -1,5 +1,9 @@
 #!/bin/bash
 # 构建 RestTick.app（SwiftPM + 手动组装 App Bundle）
+#
+# 版本号（CFBundleShortVersionString）与构建号（CFBundleVersion）的唯一来源是
+# Resources/Info.plist；下面每次构建都会删除 dist/RestTick.app，
+# 重新复制该文件，因此不要直接改 dist/RestTick.app/Contents/Info.plist。
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
@@ -35,4 +39,7 @@ if ! codesign --force --sign - "$APP" >/dev/null 2>&1; then
     echo "提示：codesign 失败，可忽略（仍可直接运行）"
 fi
 
+VERSION=$(/usr/libexec/PlistBuddy -c "Print :CFBundleShortVersionString" "$APP/Contents/Info.plist")
+BUILD=$(/usr/libexec/PlistBuddy -c "Print :CFBundleVersion" "$APP/Contents/Info.plist")
 echo "构建完成：$PWD/$APP"
+echo "版本 ${VERSION}（构建 ${BUILD}），来源：Resources/Info.plist"

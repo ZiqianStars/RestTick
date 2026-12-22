@@ -101,6 +101,22 @@ final class LocalizationManager: ObservableObject {
         "空闲 90 秒自动暂停计时（播放媒体时除外）": "Pauses after 90 s idle (except during media playback)",
         "到点弹出休息遮罩 · 已完成 %d 次休息": "Full-screen break at zero · %d breaks completed",
 
+        // 帮助与版本信息
+        "帮助": "Help",
+        "查看使用帮助与版本信息": "View help and version information",
+        "展开或收起使用帮助": "Expand or collapse help",
+        "使用帮助": "How to use",
+        "到点自动弹出全屏休息遮罩，在遮罩上按住 3 秒可提前结束": "A full-screen break appears on time; hold on the overlay for 3 seconds to end it early.",
+        "键鼠空闲 90 秒、锁屏或系统休眠时自动暂停计时": "Counting pauses after 90 s of inactivity, when the screen locks, or when the Mac sleeps.",
+        "播放视频等媒体期间不会因空闲暂停": "Media playback keeps the timer running even while you are idle.",
+        "把图片放进「打开图库」的文件夹，下次休息自动使用": "Drop images into the folder opened by “Open Gallery”; they will be used on the next break.",
+        "版本 %@（构建 %@）": "Version %@ (build %@)",
+        "版本 %@": "Version %@",
+        "版本未知": "Version unknown",
+        "需要 macOS 13 或更高版本": "Requires macOS 13 or later",
+        "项目主页": "Project page",
+        "在浏览器中打开项目主页": "Open the project page in your browser",
+
         // 休息遮罩
         "休息一下": "Take a break",
         "看看远处，活动肩颈，让眼睛放松": "Look into the distance, stretch your neck and shoulders, and let your eyes relax.",
